@@ -1,3 +1,4 @@
+import type { TicketType } from "../types.ts";
 import type { RoleKind } from "./schemas.ts";
 
 export type AccessLevel = "read" | "write" | "docs";
@@ -45,6 +46,8 @@ export interface StageSpec {
   maxSendBacks?: number;
   /** Commit the worktree after this stage. */
   commitAfter?: boolean;
+  /** Ticket types that skip this stage, e.g. ["bug"] for roles a bug fix doesn't need. */
+  skipFor?: TicketType[];
 }
 
 export interface RescueSpec {

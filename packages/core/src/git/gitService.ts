@@ -46,6 +46,16 @@ export interface Worktree {
 }
 
 export const BRANCH_PREFIX = "agents/";
+
+/**
+ * Shared branches the app never pushes to or deletes, whatever the branch-name pattern produces. On top of this
+ * the ticket's own base branch is refused, a ticket branch must be new when it's created, and pushes never force.
+ */
+const PROTECTED_BRANCH = /^(main|master|trunk|dev|develop|development|x-develop|staging|stage|test|qa|uat|prod|production|release|hotfix)$/i;
+
+export function isProtectedBranch(branch: string, baseBranch?: string): boolean {
+  return PROTECTED_BRANCH.test(branch) || (!!baseBranch && branch === baseBranch);
+}
 const BOT_NAME = "Role Bots";
 const BOT_EMAIL = "role-bots@users.noreply.github.com";
 
@@ -118,7 +128,15 @@ export class GitService {
     return { ok: true, kind: "workspace", root: path.resolve(dir), repos };
   }
 
-  async createWorktree(o: { repoPath: string; worktreesDir: string; ticketId: string; slug: string; defaultBranch: string; path?: string }): Promise<Worktree> {
+  /** True when the branch exists locally or on origin. */
+  async branchExists(repoPath: string, branch: string): Promise<boolean> {
+    if (await this.tryGit(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])) return true;
+    const remote = await this.tryGit(repoPath, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], 60_000);
+    return !!remote;
+  }
+
+  /** `branch` defaults to `agents/<slug>-<ticketId>`; it must not exist yet. */
+  async createWorktree(o: { repoPath: string; worktreesDir: string; ticketId: string; slug: string; defaultBranch: string; branch?: string; path?: string }): Promise<Worktree> {
     return this.withLock(o.repoPath, async () => {
       await this.tryGit(o.repoPath, ["fetch", "origin", o.defaultBranch], 90_000);
       const remoteRef = `refs/remotes/origin/${o.defaultBranch}`;
@@ -129,7 +147,8 @@ export class GitService {
           : undefined;
       if (!baseRef) throw new Error(`Branch '${o.defaultBranch}' was not found on origin in ${o.repoPath}. Check the PR target branch in Settings.`);
       const baseSha = await this.git(o.repoPath, ["rev-parse", baseRef]);
-      const branch = `${BRANCH_PREFIX}${o.slug}-${o.ticketId}`;
+      const branch = o.branch ?? `${BRANCH_PREFIX}${o.slug}-${o.ticketId}`;
+      if (isProtectedBranch(branch, o.defaultBranch)) throw new Error(`Refusing to create the ticket branch "${branch}": that name is a shared branch.`);
       const wtPath = o.path ?? path.join(o.worktreesDir, `${o.slug.slice(0, 24)}-${o.ticketId}`);
       fs.mkdirSync(path.dirname(wtPath), { recursive: true });
       await this.git(o.repoPath, ["worktree", "add", "-b", branch, wtPath, baseSha]);
@@ -209,8 +228,8 @@ export class GitService {
   }
 
   async pushBranch(o: { worktree: string; branch: string; defaultBranch: string }): Promise<void> {
-    if (!o.branch.startsWith(BRANCH_PREFIX) || o.branch === o.defaultBranch) {
-      throw new Error(`Refusing to push branch "${o.branch}": only ${BRANCH_PREFIX}* branches are ever pushed.`);
+    if (isProtectedBranch(o.branch, o.defaultBranch)) {
+      throw new Error(`Refusing to push branch "${o.branch}": the team only pushes its own ticket branches, never shared ones.`);
     }
     const current = await this.git(o.worktree, ["rev-parse", "--abbrev-ref", "HEAD"]);
     if (current !== o.branch) throw new Error(`Refusing to push: worktree is on "${current}", expected "${o.branch}".`);
@@ -222,7 +241,7 @@ export class GitService {
       await this.tryGit(repoPath, ["worktree", "remove", "--force", worktree]);
       if (fs.existsSync(worktree)) fs.rmSync(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       await this.tryGit(repoPath, ["worktree", "prune"]);
-      if (o.deleteBranch?.startsWith(BRANCH_PREFIX)) await this.tryGit(repoPath, ["branch", "-D", o.deleteBranch]);
+      if (o.deleteBranch && !isProtectedBranch(o.deleteBranch)) await this.tryGit(repoPath, ["branch", "-D", o.deleteBranch]);
     });
   }
 }

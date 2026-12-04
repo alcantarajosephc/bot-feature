@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type TicketDetail } from "../api.ts";
 import { STATUS_LABEL, STATUS_TONE, WORKER_TONE } from "../format.ts";
 import { avatarUrl } from "../office/sprites.ts";
+import { ApprovalBox } from "./Approval.tsx";
 import { FollowUpBox } from "./FollowUp.tsx";
 import { Modal } from "./Modal.tsx";
 import { actions, useApp } from "../store.ts";
@@ -79,6 +80,7 @@ export function TicketActions() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [followUpOpen, setFollowUpOpen] = useState(false);
+  const [planOpen, setPlanOpen] = useState(false);
   if (!t) return null;
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -100,7 +102,17 @@ export function TicketActions() {
           <FollowUpBox ticket={t} onDone={() => setFollowUpOpen(false)} />
         </Modal>
       )}
+      {planOpen && t.status === "awaiting_approval" && (
+        <Modal title={`Plan: ${t.title}`} onClose={() => setPlanOpen(false)}>
+          <ApprovalBox ticket={t} onDone={() => setPlanOpen(false)} />
+        </Modal>
+      )}
       <TicketBadge status={t.status} />
+      {t.status === "awaiting_approval" && (
+        <button className="small-btn primary" onClick={() => setPlanOpen(true)} data-testid="review-plan">
+          Review plan
+        </button>
+      )}
       {t.status === "paused" && (
         <>
           <span className="small muted">resumes {t.resumeAt ? new Date(t.resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "soon"}</span>
@@ -109,13 +121,13 @@ export function TicketActions() {
           </button>
         </>
       )}
-      {["queued", "running", "paused"].includes(t.status) && (
+      {["queued", "running", "paused", "awaiting_approval"].includes(t.status) && (
         <button className="small-btn" disabled={busy} onClick={() => act(() => api.cancel(t.id))}>
           Cancel
         </button>
       )}
       {canFollowUp && (
-        <button className="small-btn" onClick={() => setFollowUpOpen(true)} title="Request a change, address review comments, or update from main">
+        <button className="small-btn" onClick={() => setFollowUpOpen(true)} title="Request a change, address review comments, update from main, or verify the deployed build">
           Follow up
         </button>
       )}

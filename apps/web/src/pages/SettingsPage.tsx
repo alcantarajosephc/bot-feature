@@ -61,7 +61,7 @@ function WorkspaceRepos({ repos, s, up }: { repos: WorkspaceRepoCheck[]; s: AppS
             <th>Repository</th>
             <th>Remote</th>
             <th>PR target branch (empty = default)</th>
-            <th>Test command (empty = <code>npm test</code> if present)</th>
+            <th>Checks before PR, one per line (empty = <code>npm test</code> if present)</th>
           </tr>
         </thead>
         <tbody>
@@ -84,7 +84,8 @@ function WorkspaceRepos({ repos, s, up }: { repos: WorkspaceRepoCheck[]; s: AppS
                 />
               </td>
               <td>
-                <input
+                <textarea
+                  rows={2}
                   aria-label={`Test command for ${r.name}`}
                   disabled={!r.ok}
                   value={s.repoTestCommands[r.name] ?? ""}
@@ -250,6 +251,21 @@ export function SettingsPage() {
         </button>
       </section>
 
+      <section className="card" data-testid="workflow-settings">
+        <h2>Your workflow</h2>
+        <label>
+          Playbook: your own ticket workflow file, given to every role as rules (read only, never changed)
+          <input value={s.playbookPath} onChange={(e) => up({ playbookPath: e.target.value })} placeholder="~/.claude/commands/ticket.md" aria-label="Playbook file" />
+        </label>
+        <p className="small muted">
+          For example the Claude Code command you use for tickets. The planning roles write the brief, your approval below is the “go”, and Dev, QA, Security and Docs carry it out. Steps that need tools the bots don't have (MCP, terminal panels, interactive browsers) are skipped and reported.
+        </p>
+        <label className="inline">
+          <input type="checkbox" checked={s.requireApproval} onChange={(e) => up({ requireApproval: e.target.checked })} aria-label="Wait for my go" /> Wait for my go: stop after planning and let me approve the plan before Dev changes anything
+        </label>
+        <p className="small muted">Tickets marked as bugs (a Jira Bug, a GitHub “bug” label, or the Bug fix box) skip the CEO and Designer.</p>
+      </section>
+
       <section className="card">
         <h2>Publishing</h2>
         <label className="inline">
@@ -263,6 +279,11 @@ export function SettingsPage() {
           </label>
         )}
         {checks?.repo.kind === "workspace" && <p className="small muted">For a folder with several repos, set the PR target branch per repo under Target project.</p>}
+        <label>
+          Branch name pattern: <code>{"{key}"}</code> Jira/GitHub key, <code>{"{slug}"}</code> title, <code>{"{id}"}</code> ticket id, <code>{"{type}"}</code> bugfix or feature (empty = <code>agents/&lt;key&gt;-&lt;title&gt;-&lt;id&gt;</code>)
+          <input value={s.branchTemplate} onChange={(e) => up({ branchTemplate: e.target.value })} placeholder="bugfix/XY-{key}" aria-label="Branch name pattern" />
+        </label>
+        <p className="small muted">If a branch with that name already exists (yours or a teammate's), the ticket id is added to the end, so the team never reuses someone else's branch. Shared branches such as main or develop are never used.</p>
       </section>
 
       <section className="card">
@@ -296,8 +317,8 @@ export function SettingsPage() {
             <input type="number" min={1} value={s.usageLimitRetryMinutes} onChange={(e) => up({ usageLimitRetryMinutes: Number(e.target.value) })} />
           </label>
           <label>
-            Test command for the final gate (empty = <code>npm test</code> if present; for a folder of several repos, set it per repo above)
-            <input value={s.testCommand} onChange={(e) => up({ testCommand: e.target.value })} placeholder="npm test" />
+            Checks for the final gate, one per line, all must pass (empty = <code>npm test</code> if present; for a folder of several repos, set them per repo above)
+            <textarea rows={3} value={s.testCommand} onChange={(e) => up({ testCommand: e.target.value })} placeholder={"npm test\nnpm run lint"} aria-label="Test commands" />
           </label>
         </div>
         <label>

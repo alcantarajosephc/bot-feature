@@ -1,4 +1,4 @@
-import type { TicketInput } from "../types.ts";
+import type { TicketInput, TicketType } from "../types.ts";
 
 /**
  * Where tickets come from. Today only manual entry; Jira, Linear and GitHub Issues
@@ -20,12 +20,12 @@ export class ManualTicketSource implements TicketSource {
   async fetch(): Promise<TicketInput> {
     throw new Error("Manual tickets are entered directly, not fetched.");
   }
-  create(title: string, description: string): TicketInput {
+  create(title: string, description: string, type?: TicketType): TicketInput {
     const t = title.trim();
     if (!t) throw new Error("A ticket needs a title.");
     if (t.length > 200) throw new Error("Ticket titles are limited to 200 characters.");
     if (description.length > 20_000) throw new Error("Ticket descriptions are limited to 20,000 characters.");
-    return { title: t, description: description.trim(), source: this.id };
+    return { title: t, description: description.trim(), source: this.id, ...(type ? { type } : {}) };
   }
 }
 

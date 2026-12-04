@@ -40,10 +40,15 @@ function isLocalRequest(req: FastifyRequest): boolean {
   }
 }
 
+/** "bug" skips the stages a bug fix doesn't need. For issues it overrides the type read from Jira or GitHub. */
+const ticketType = z.enum(["bug", "feature"]).optional();
 const ticketBody = z.union([
-  z.object({ issue: z.string().min(1).max(500), repoPath: z.string().max(1000).optional() }),
-  z.object({ title: z.string().min(1).max(200), description: z.string().max(20_000).default(""), repoPath: z.string().max(1000).optional() }),
+  z.object({ issue: z.string().min(1).max(500), repoPath: z.string().max(1000).optional(), type: ticketType }),
+  z.object({ title: z.string().min(1).max(200), description: z.string().max(20_000).default(""), repoPath: z.string().max(1000).optional(), type: ticketType }),
 ]);
+
+/** Tickets the team is still working on (or waiting on a person for), so the same issue isn't started twice. */
+const BUSY = ["queued", "running", "paused", "awaiting_approval"];
 
 export async function buildApp(rt: Runtime, o: { serveWeb?: boolean } = {}): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
@@ -100,11 +105,12 @@ export async function buildApp(rt: Runtime, o: { serveWeb?: boolean } = {}): Pro
     let input;
     try {
       input = "issue" in parsed.data ? await rt.issues.fetch(parsed.data.issue, { defaultRepo: await defaultRepo(repoPath) }) : manual.create(parsed.data.title, parsed.data.description);
+      if (parsed.data.type) input = { ...input, type: parsed.data.type };
     } catch (e) {
       return reply.code(400).send({ error: (e as Error).message });
     }
     if (input.sourceRef) {
-      const busy = rt.store.listTickets(500).find((t) => t.sourceRef === input.sourceRef && ["queued", "running", "paused"].includes(t.status));
+      const busy = rt.store.listTickets(500).find((t) => t.sourceRef === input.sourceRef && BUSY.includes(t.status));
       if (busy) return reply.code(409).send({ error: `${input.sourceRef} is already being worked on (ticket "${busy.title}").` });
     }
     const ticket = rt.team.submit(input, repoPath);
@@ -117,11 +123,33 @@ export async function buildApp(rt: Runtime, o: { serveWeb?: boolean } = {}): Pro
     return { ok: true };
   });
 
-  const followUpBody = z.object({ kind: z.enum(["change", "review", "update"]), text: z.string().max(20_000).optional() });
+  const notesBody = z.object({ notes: z.string().max(20_000).optional() });
+
+  app.post<{ Params: { id: string } }>("/api/tickets/:id/approve", async (req, reply) => {
+    const body = notesBody.safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: "Notes are limited to 20,000 characters." });
+    try {
+      return rt.team.approve(req.params.id, body.data.notes ?? "");
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tickets/:id/plan-changes", async (req, reply) => {
+    const body = notesBody.safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: "Notes are limited to 20,000 characters." });
+    try {
+      return rt.team.requestPlanChanges(req.params.id, body.data.notes ?? "");
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message });
+    }
+  });
+
+  const followUpBody = z.object({ kind: z.enum(["change", "review", "update", "verify"]), text: z.string().max(20_000).optional() });
 
   app.post<{ Params: { id: string } }>("/api/tickets/:id/follow-up", async (req, reply) => {
     const body = followUpBody.safeParse(req.body);
-    if (!body.success) return reply.code(400).send({ error: "Choose a follow-up: change, review or update." });
+    if (!body.success) return reply.code(400).send({ error: "Choose a follow-up: change, review, update or verify." });
     try {
       return await rt.team.followUp(req.params.id, body.data);
     } catch (e) {

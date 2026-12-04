@@ -209,7 +209,8 @@ export class JiraClient {
     if (comments.length) parts.push("## Comments on the issue\n\n" + comments.map((c) => `**${c.who}:** ${c.body.slice(0, 2000)}`).join("\n\n"));
     let description = parts.join("\n\n");
     if (description.length > MAX_DESCRIPTION) description = description.slice(0, MAX_DESCRIPTION) + "\n\n…(truncated)";
-    return { title: (f.summary ?? key).trim().slice(0, 200), description, source: "jira", sourceRef: issue.key, sourceUrl: this.browseUrl(issue.key) };
+    const type = /bug|defect/i.test(f.issuetype?.name ?? "") ? "bug" : "feature";
+    return { title: (f.summary ?? key).trim().slice(0, 200), description, source: "jira", sourceRef: issue.key, sourceUrl: this.browseUrl(issue.key), type };
   }
 
   private project(): string {

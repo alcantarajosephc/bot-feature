@@ -88,10 +88,12 @@ const KIND_LABEL: Record<RevisionInfo["kind"], string> = {
   change: "Change request",
   review: "Review comments",
   update: "Update from default branch",
+  verify: "Verified on the deployed build",
 };
 
 function revisionsSection(revisions: RevisionInfo[] | undefined): string {
-  const done = (revisions ?? []).filter((r) => r.status === "done" || r.status === "running");
+  // verifying a deployed build changes no code, so it isn't a revision of the PR
+  const done = (revisions ?? []).filter((r) => r.kind !== "verify" && (r.status === "done" || r.status === "running"));
   if (!done.length) return "";
   const items = done.map((r) => {
     const req = r.request.length > 1200 ? r.request.slice(0, 1200) + "…" : r.request;

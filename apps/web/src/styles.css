@@ -997,3 +997,16 @@ tr.clickable:hover td {
     grid-template-columns: 1fr;
   }
 }
+
+.approval {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.approval .brief {
+  max-height: 55vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 4px 12px;
+}

@@ -131,9 +131,9 @@ export const roles: RoleConfig[] = [
 
 export const pipeline: PipelineConfig = {
   stages: [
-    { id: "ceo", role: "ceo" },
+    { id: "ceo", role: "ceo", skipFor: ["bug"] },
     { id: "pm", role: "pm" },
-    { id: "designer", role: "designer" },
+    { id: "designer", role: "designer", skipFor: ["bug"] },
     { id: "cto", role: "cto", sendBackTo: "pm", maxSendBacks: 1 },
     { id: "security-plan", role: "security", mode: "plan", sendBackTo: "cto", maxSendBacks: 2 },
     { id: "dev", role: "dev", commitAfter: true },

@@ -48,6 +48,7 @@ export function Backlog() {
 
   const all = Object.values(tickets);
   const now = all.filter((t) => t.status === "running" || t.status === "paused").sort((a, b) => a.createdAt - b.createdAt);
+  const waiting = all.filter((t) => t.status === "awaiting_approval").sort((a, b) => a.updatedAt - b.updatedAt);
   const next = queuedInOrder(tickets);
   const attention = all.filter((t) => t.status === "error").sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5);
   const ideaList = Object.values(ideas);
@@ -68,6 +69,25 @@ export function Backlog() {
   return (
     <aside className="backlog" data-testid="backlog" aria-label="Backlog">
       <h3>Backlog</h3>
+
+      {waiting.length > 0 && (
+        <section data-testid="backlog-waiting">
+          <h4>
+            Waiting for your go <span className="count">{waiting.length}</span>
+          </h4>
+          {waiting.map((t) => (
+            <div key={t.id} className={`backlog-item ${selected === t.id ? "selected" : ""}`} style={{ borderLeftColor: sourceColor(t.source) }}>
+              <button className="link title" onClick={() => pick(t)}>
+                {t.title}
+              </button>
+              <div className="meta">
+                <TicketBadge status={t.status} /> <Source t={t} />
+              </div>
+              <div className="small muted">Plan ready. Open it and use Review plan.</div>
+            </div>
+          ))}
+        </section>
+      )}
 
       <section data-testid="backlog-now">
         <h4>Working on</h4>

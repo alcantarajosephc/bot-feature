@@ -7,7 +7,7 @@ Ticket → CEO → PM → Designer → CTO → Security (plan) → Dev → QA �
 ```
 
 - **Real agents.** Every role is a Claude Code agent running headless (`claude -p`) on **your Claude subscription**. No API key and no per-token billing.
-- **Isolated.** Each ticket gets its own git worktree on an `agents/<ticket>` branch. Your checkout and the default branch are never touched. Nothing is ever merged.
+- **Isolated.** Each ticket gets its own git worktree on its own branch (`agents/<ticket>` unless you set a pattern). Your checkout and the default branch are never touched. Nothing is ever merged.
 - **Guarded.** A guard hook checks every tool call: file access must stay inside the worktree, each role has its own write scope, and commands come from an allowlist with no shell chaining. Pushes and PRs are done by the orchestrator, never by an agent.
 
 ## Quick start
@@ -71,6 +71,22 @@ Your own checkouts are never touched: no files change and nothing is checked out
 ### Which branch PRs go to
 
 By default a ticket branches out from the remote's default branch (`origin/HEAD`) and its PR targets that branch. To use another one (say your team merges into `develop`), set **PR target branch** in Settings → Publishing, or per repo for a folder of several repos. The same branch is what the ticket starts from, what its PR targets and what **Update from main** merges, so the bots always build on the code the PR goes into. A branch that doesn't exist on `origin` stops the ticket with a clear error before any agent runs.
+
+### Fit it to how you already work
+
+All of these are in **Settings** and off or empty by default:
+
+- **Playbook** (Settings → Your workflow). Point it at the file you already use to run tickets with Claude Code, e.g. `~/.claude/commands/ticket.md`. Every role gets it as read-only rules. The planning roles write the brief, your approval is the "go", and Dev, QA, Security and Docs carry it out. Steps that need tools the bots don't have (MCP servers, terminal panels, interactive browsers) are skipped and reported, never worked around. The file is never changed.
+- **Wait for my go.** The team plans the ticket, then stops with the plan (**Waiting for your go**) before Dev changes anything. Open it with **Review plan**. Click **Go**, optionally with notes for Dev, or click **Change the plan** with what to change; the CTO revises and it waits again. A waiting ticket doesn't block the queue.
+- **Bug tickets skip the CEO and Designer.** A ticket counts as a bug when it's a Jira Bug, has a GitHub `bug` label, or you tick **Bug fix** on the new-ticket form. Which stages skip is set per stage in `roles/roles.config.ts` (`skipFor`).
+- **Branch name pattern**, e.g. `bugfix/XY-{key}` gives `bugfix/XY-PROJ-8145`. The placeholders are `{key}` (Jira/GitHub key, else the ticket id), `{slug}` (title), `{id}` and `{type}` (`bugfix` or `feature`). If that branch already exists, locally or on origin, the ticket id is added to the end, so the team never reuses someone's branch. Shared branches (main, master, develop, x-develop, release, the target branch and similar) are never created, pushed or deleted, and pushes never force.
+- **Several checks before the PR.** The test command takes one command per line, per repo in a workspace. For example, the same checks your CI runs:
+  ```
+  ./gradlew spotlessCheck checkstyleMain
+  ./gradlew test
+  ```
+  They run in order and all must pass; the gate stops at the first failure and sends its output to Dev. Dev and QA may run them too.
+- **Verify on test**, a follow-up for after you deploy. See below.
 
 ### Your CLAUDE.md is used, never changed
 
@@ -136,8 +152,9 @@ Keep working on the same ticket instead of creating a new one. Click **Follow up
 | **Request a change** | Your text goes to Dev; then QA, Security (diff), Docs and the test gate run again |
 | **Address review comments** | New PR comments from people with write access (reviews, conversation, inline code comments) go to Dev. Comments from anyone else are ignored |
 | **Update from main / fix conflicts** | The latest PR target branch (the default branch unless set in Settings) is merged in (never rebased, never force-pushed). Clean merge: only QA + test gate. Conflicts: Dev resolves them, the app checks no conflict markers remain, then QA + Security |
+| **Verify on test** | After you deploy the PR, say where (URL, build) and what to check. QA verifies the ticket on that environment (specs, screenshots, demo as your playbook describes) and reports pass/fail with evidence under **View report**. It changes no code and doesn't touch the PR. If something fails, follow up with a change request |
 
-Each follow-up pushes new commits to the **same branch and PR**, adds a "Revisions" section to the PR description, and shows up as **Revision N** on the ticket with its own role outputs. CEO, PM, Designer and CTO don't run again, so a follow-up uses roughly a third of a full run.
+Each follow-up except **Verify on test** pushes new commits to the **same branch and PR**, adds a "Revisions" section to the PR description, and shows up as **Revision N** on the ticket with its own role outputs. CEO, PM, Designer and CTO don't run again, so a follow-up uses roughly a third of a full run.
 
 ## Views
 
@@ -161,8 +178,8 @@ Each follow-up pushes new commits to the **same branch and PR**, adds a "Revisio
 | qa | QA | read, project scripts | pass/fail per criterion with evidence |
 | security-diff | Security | read, `git diff`, `npm audit/view` | findings, verdict per new dependency |
 | docs | Docs | edit README/CHANGELOG/docs only | documentation updates |
-| test gate | orchestrator | runs the project's test command | pass/fail |
-| publish | orchestrator | push `agents/*`, `gh pr create` | the PR |
+| test gate | orchestrator | runs the project's test commands (one per line) | pass/fail |
+| publish | orchestrator | push the ticket branch, open the PR (GitHub or Bitbucket) | the PR |
 
 **Loops and stops**
 - CEO rejects: stop, no code, rejection report.
@@ -170,6 +187,8 @@ Each follow-up pushes new commits to the **same branch and PR**, adds a "Revisio
 - Security blocks the plan: back to CTO (up to 2 times).
 - QA fails: back to Dev (up to 3). Security blocks the diff or a new dependency: back to Dev (up to 2). The test gate fails: back to Dev (counts as a QA round).
 - When fix-up rounds run out: one **rescue**. The CTO re-plans with the full failure history and Dev gets 2 more rounds. If that still fails: a report and **no PR**; the branch stays local.
+- **Wait for my go** on: the ticket stops before Dev until you approve the plan or ask for changes.
+- Bug tickets skip the CEO and Designer stages.
 - Usage limit hit: the ticket pauses and resumes automatically after the reset.
 - Crash, bad output or a CLI error: the ticket shows **Error** with a **Retry** button that resumes from the failed stage.
 
@@ -177,7 +196,7 @@ Each follow-up pushes new commits to the **same branch and PR**, adds a "Revisio
 
 | Risk | Guardrail |
 |---|---|
-| Touching your checkout or main | Per-ticket worktree outside your repo; writes outside it are blocked; only `agents/*` branches are ever pushed; there is no merge code path |
+| Touching your checkout or main | Per-ticket worktree outside your repo; writes outside it are blocked; only the ticket's own new branch is ever pushed (never main, develop, the target branch or other shared names, never forced); there is no merge code path |
 | Dangerous commands | Per-role allowlist (`*` = any arguments); no `; & \| < > $ ( )`; `git push`, `gh` and branch changes are always blocked; installs must use `--ignore-scripts` |
 | Prompt injection via ticket or repo | No web tools; read-only roles; secrets (`ANTHROPIC_*`, `GH_TOKEN`, cloud creds) stripped from agent env; user/project Claude settings and MCP servers not loaded; human review of the PR |
 | Changing the developers' own AI/editor setup | `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.vscode/` and similar are write-protected for every role; they're only read, as guidance |

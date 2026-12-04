@@ -35,6 +35,7 @@ export interface IssuePreview {
   source: string;
   sourceRef?: string;
   sourceUrl?: string;
+  type?: "bug" | "feature";
 }
 
 export interface Checks {
@@ -68,12 +69,14 @@ export type SecretStatus = Partial<Record<SecretKey, { set: boolean; fromEnv?: b
 export const api = {
   state: () => req<StateResponse>("GET", "/api/state"),
   ticket: (id: string) => req<TicketDetail>("GET", `/api/tickets/${id}`),
-  createTicket: (title: string, description: string) => req<Ticket>("POST", "/api/tickets", { title, description }),
-  createFromIssue: (issue: string) => req<Ticket>("POST", "/api/tickets", { issue }),
+  createTicket: (title: string, description: string, type?: "bug" | "feature") => req<Ticket>("POST", "/api/tickets", { title, description, type }),
+  createFromIssue: (issue: string, type?: "bug" | "feature") => req<Ticket>("POST", "/api/tickets", { issue, type }),
   previewIssue: (ref: string) => req<IssuePreview>("GET", `/api/issues/preview?ref=${encodeURIComponent(ref)}`),
   cancel: (id: string) => req("POST", `/api/tickets/${id}/cancel`),
   retry: (id: string) => req("POST", `/api/tickets/${id}/retry`),
-  followUp: (id: string, kind: "change" | "review" | "update", text: string) => req<Ticket>("POST", `/api/tickets/${id}/follow-up`, { kind, text }),
+  followUp: (id: string, kind: "change" | "review" | "update" | "verify", text: string) => req<Ticket>("POST", `/api/tickets/${id}/follow-up`, { kind, text }),
+  approve: (id: string, notes: string) => req<Ticket>("POST", `/api/tickets/${id}/approve`, { notes }),
+  planChanges: (id: string, notes: string) => req<Ticket>("POST", `/api/tickets/${id}/plan-changes`, { notes }),
   resumeNow: (id: string) => req("POST", `/api/tickets/${id}/resume-now`),
   settings: () => req<{ settings: AppSettings; secrets: SecretStatus }>("GET", "/api/settings"),
   saveSettings: (patch: Partial<AppSettings>) => req<{ settings: AppSettings; secrets: SecretStatus }>("PUT", "/api/settings", patch),

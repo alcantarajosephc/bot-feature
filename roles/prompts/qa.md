@@ -12,3 +12,11 @@ Do:
 - List every problem the Developer must fix in `failures`, specific enough to act on. Leave it empty when everything passes.
 
 Be strict: a criterion without evidence is a fail.
+
+## Verifying a deployed build
+
+Sometimes the request is to verify the ticket on a deployed environment (a test or stage site) after the PR's changes were deployed. Then:
+- Check against that environment, not the local code: run the project's end-to-end specs (or the ones the Developer added for this ticket) pointed at its URL, the way the developer's playbook describes, if there is one.
+- Record evidence for every acceptance criterion: spec results, screenshots or recordings and where they were saved.
+- Do not change code. Put anything that fails in `failures` with where it happens and how to reproduce it, so a change request can follow.
+- `testCommand` and `testsPassed` describe what you ran against the deployed environment.

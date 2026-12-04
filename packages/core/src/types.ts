@@ -4,6 +4,7 @@ export type TicketStatus =
   | "queued"
   | "running"
   | "paused"
+  | "awaiting_approval" // planning done; waiting for a person to say "go" before Dev starts
   | "pr_opened" // real PR opened on GitHub
   | "pr_ready" // dry-run: PR text produced, nothing pushed
   | "rejected"
@@ -54,15 +55,19 @@ export interface TicketInput {
   /** e.g. "owner/repo#12" for GitHub issues. */
   sourceRef?: string;
   sourceUrl?: string;
+  /** "bug" lets the pipeline skip stages a bug fix doesn't need (see StageSpec.skipFor). */
+  type?: TicketType;
 }
 
+export type TicketType = "bug" | "feature";
+
 /** Work requested on a ticket after its PR exists. */
-export type FollowUpKind = "change" | "review" | "update";
+export type FollowUpKind = "change" | "review" | "update" | "verify";
 
 export interface RevisionInfo {
   n: number;
   kind: FollowUpKind;
-  /** What was asked (the change request, the review comments, or the merge). */
+  /** What was asked (the change request, the review comments, the merge, or where to verify the deployed build). */
   request: string;
   status: "running" | "done" | "failed" | "cancelled";
   startedAt: number;
@@ -102,6 +107,8 @@ export interface Ticket extends TicketInput {
   prUrl?: string;
   prBody?: string;
   report?: string;
+  /** The plan waiting for approval (status "awaiting_approval"), or the last approved one. */
+  brief?: string;
   error?: string;
   resumeAt?: number;
   usage: Usage;

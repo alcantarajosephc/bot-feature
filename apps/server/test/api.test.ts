@@ -126,6 +126,42 @@ describe("API", () => {
     expect(d.runs.filter((r: { revision?: number }) => r.revision === 1).length).toBe(4);
   });
 
+  it("waits for the go on a bug ticket's plan, then runs it; Verify on test reports on the deployed build", async () => {
+    await app.inject({ method: "PUT", url: "/api/settings", headers: H, payload: { requireApproval: true } });
+    try {
+      const t = (await app.inject({ method: "POST", url: "/api/tickets", headers: H, payload: { title: "Fix the greet fallback", type: "bug" } })).json() as Ticket;
+      expect(t.type).toBe("bug");
+      const waiting = await rt.team.waitForStatus(t.id, ["awaiting_approval"]);
+      expect(waiting.brief).toContain("CTO");
+      const runs = (await app.inject({ method: "GET", url: `/api/tickets/${t.id}`, headers: H })).json().runs.map((r: { stageId: string }) => r.stageId);
+      expect(runs).not.toContain("ceo");
+      expect(runs).not.toContain("dev");
+
+      expect((await app.inject({ method: "POST", url: `/api/tickets/${t.id}/plan-changes`, headers: H, payload: {} })).statusCode).toBe(400);
+      const go = await app.inject({ method: "POST", url: `/api/tickets/${t.id}/approve`, headers: H, payload: { notes: "Minimal fix." } });
+      expect(go.statusCode).toBe(200);
+      const done = await rt.team.waitForFinal(t.id);
+      expect(done.status).toBe("pr_ready");
+      expect((await app.inject({ method: "POST", url: `/api/tickets/${t.id}/approve`, headers: H, payload: {} })).json().error).toMatch(/not waiting/);
+
+      const verify = await app.inject({ method: "POST", url: `/api/tickets/${t.id}/follow-up`, headers: H, payload: { kind: "verify", text: "Deployed to https://test.example.com" } });
+      expect(verify.statusCode).toBe(200);
+      const checked = await rt.team.waitForFinal(t.id);
+      expect(checked.revisions?.at(-1)).toMatchObject({ kind: "verify", status: "done" });
+    } finally {
+      await app.inject({ method: "PUT", url: "/api/settings", headers: H, payload: { requireApproval: false } });
+    }
+  });
+
+  it("validates the branch name pattern and the workflow settings", async () => {
+    const put = (payload: object) => app.inject({ method: "PUT", url: "/api/settings", headers: H, payload });
+    const ok = await put({ branchTemplate: " bugfix/XY-{key} ", playbookPath: "~/.claude/commands/ticket.md", testCommand: "npm test\nnpm run lint" });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().settings).toMatchObject({ branchTemplate: "bugfix/XY-{key}", playbookPath: "~/.claude/commands/ticket.md", testCommand: "npm test\nnpm run lint" });
+    for (const bad of ["develop", "-{key}", "a..{key}", "bug fix/{key}"]) expect((await put({ branchTemplate: bad })).statusCode, bad).toBe(400);
+    await put({ branchTemplate: "", playbookPath: "", testCommand: "" });
+  });
+
   it("runs the research loop and turns an approved idea into a ticket", async () => {
     await app.inject({ method: "PUT", url: "/api/settings", headers: H, payload: { productBrief: "Math helpers for schools.", maxIdeas: 4, ideasPerRound: 2 } });
     const start = await app.inject({ method: "POST", url: "/api/lab/start", headers: H });

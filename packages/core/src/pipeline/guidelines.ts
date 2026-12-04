@@ -108,3 +108,42 @@ export function renderGuidelines(sources: GuidelineSource[], o: { multiRepo: boo
     ...parts,
   ].join("\n\n");
 }
+
+const MAX_PLAYBOOK = 40_000;
+
+/**
+ * The developer's own ticket workflow (for example a Claude Code command file such as ~/.claude/commands/ticket.md),
+ * read once per run and never changed. It is written for one assistant working with a person in a chat, so the
+ * header maps it onto the team: planning roles write the brief, the app's approval step is the "go", and the app
+ * handles branches, commits and the PR.
+ */
+export function loadPlaybook(file: string): { ok: true; text: string } | { ok: false; error: string } {
+  const resolved = file.startsWith("~") ? path.join(os.homedir(), file.slice(1)) : file;
+  let text: string;
+  try {
+    text = fs.readFileSync(resolved, "utf8");
+  } catch {
+    return { ok: false, error: `${resolved} could not be read.` };
+  }
+  text = text
+    .replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, "") // command front matter
+    .replace(/\$ARGUMENTS/g, "(the ticket given to you below)")
+    .trim();
+  if (!text) return { ok: false, error: `${resolved} is empty.` };
+  if (text.length > MAX_PLAYBOOK) text = text.slice(0, MAX_PLAYBOOK) + "\n\n_(truncated)_";
+  return {
+    ok: true,
+    text: [
+      "# The developer's playbook",
+      "This is how the developer who owns this project works tickets. Follow its rules for evidence, where fixes go, testing, data, gates and reporting. It was written for a single assistant talking with the developer, so apply it like this:",
+      "- Phases: planning roles (CEO, PM, Designer, CTO, Security reviewing the plan) together produce the brief / first phase. The developer approves that plan in the app; that approval is the \"go\". Dev, QA, Security reviewing the diff and Docs carry out the execution phase. Do your part of it, not another role's.",
+      "- Never stop to wait for a reply or ask a question: nobody answers mid-run. Where the playbook says to stop for the developer (a propose-first gate, a blocker, a business value that isn't in the codebase), put it in your output (summary, risks or blocking items) and carry on with everything outside it.",
+      "- The app creates the branch, commits on it and opens the pull request for review. Ignore instructions about creating branches, committing, leaving changes uncommitted or pushing.",
+      "- Steps that need tools you don't have (MCP servers, session titles, terminal panels, skills, interactive browsers, databases): skip them and say what you couldn't check. Never work around a missing permission.",
+      "- Paths in it are on the developer's machine. Your working directory is the ticket's workspace; use the same paths relative to the repositories.",
+      "- The team rules above still win where they conflict (for example which commands you may run).",
+      "",
+      text,
+    ].join("\n"),
+  };
+}

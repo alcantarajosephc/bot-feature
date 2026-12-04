@@ -25,6 +25,8 @@ function TicketInputNode() {
   const [description, setDescription] = useState("");
   const [issueRef, setIssueRef] = useState("");
   const [preview, setPreview] = useState<IssuePreview>();
+  /** undefined = use the issue's own type (Jira issue type / GitHub label); manual tickets default to not a bug. */
+  const [bug, setBug] = useState<boolean>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -49,14 +51,15 @@ function TicketInputNode() {
     setError(undefined);
     try {
       if (mode === "issue") {
-        await api.createFromIssue(issueRef);
+        await api.createFromIssue(issueRef, bug === undefined ? undefined : bug ? "bug" : "feature");
         setIssueRef("");
         setPreview(undefined);
       } else {
-        await api.createTicket(title, description);
+        await api.createTicket(title, description, bug ? "bug" : undefined);
         setTitle("");
         setDescription("");
       }
+      setBug(undefined);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -134,6 +137,9 @@ function TicketInputNode() {
           )}
         </>
       )}
+      <label className="inline small">
+        <input type="checkbox" checked={bug ?? (mode === "issue" && preview?.type === "bug")} onChange={(e) => setBug(e.target.checked)} aria-label="Bug fix" /> Bug fix (skips the CEO and Designer)
+      </label>
       <div className="small muted target">
         Target: {repo ? <code title={repo}>{repo.split(/[\\/]/).slice(-2).join("/")}</code> : <Link to="/settings">choose a project in Settings</Link>}
         {provider === "demo" && <span className="badge tone-warn">demo mode</span>}
@@ -222,6 +228,7 @@ function PrNode() {
             </button>
           )}
           {t.status === "paused" && <p className="small">Usage limit reached. Resumes {t.resumeAt ? `at ${time(t.resumeAt)}` : "soon"}.</p>}
+          {t.status === "awaiting_approval" && <p className="small">Plan ready: review it and say go (Review plan, in the toolbar).</p>}
           {isActive(t) && <p className="small muted">{t.status === "queued" ? "Waiting in the backlog" : stageLabel(t.stage)}</p>}
           {t.error && <p className="error-text small">{t.error}</p>}
           {t.branch && (

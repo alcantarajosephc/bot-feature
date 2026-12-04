@@ -23,6 +23,9 @@ export interface AppSettings {
   repoTestCommands: Record<string, string>;
   baseBranch: string;
   repoBaseBranches: Record<string, string>;
+  playbookPath: string;
+  requireApproval: boolean;
+  branchTemplate: string;
   atlassianEmail: string;
   jiraSite: string;
   jiraProjectKey: string;

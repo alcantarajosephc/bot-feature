@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { EventBus, type HandoffKind, type WorkerSnapshot } from "../bus/eventBus.ts";
-import { GitService, type WorkspaceInfo } from "../git/gitService.ts";
+import { BRANCH_PREFIX, GitService, isProtectedBranch, type WorkspaceInfo } from "../git/gitService.ts";
 import { buildFailureReport, buildPrBody, buildPrTitle, type Feedback } from "../pr/prBuilder.ts";
 import type { PrPublisher } from "../pr/publishers.ts";
 import type { AgentProvider, AgentRunRequest, AgentRunResult } from "../providers/types.ts";
@@ -10,12 +10,12 @@ import { parseRoleOutput } from "../roles/parseOutput.ts";
 import { renderOutput } from "../roles/render.ts";
 import { jsonSchemaFor, schemasByKind } from "../roles/schemas.ts";
 import type { Store } from "../store/store.ts";
-import { addUsage, emptyUsage, FINAL_STATUSES, type FollowUpKind, type LogKind, type RevisionInfo, type StageRun, type Ticket, type TicketInput, type TicketRepo, type Usage } from "../types.ts";
+import { addUsage, emptyUsage, FINAL_STATUSES, type FollowUpKind, type LogKind, type RevisionInfo, type StageRun, type Ticket, type TicketInput, type TicketRepo, type TicketStatus, type Usage } from "../types.ts";
 import type { ReviewSource } from "../tickets/github.ts";
 import { exec, tail } from "../util/exec.ts";
 import { RoleWorker } from "../workers/roleWorker.ts";
 import { evaluateGate } from "./gates.ts";
-import { guidelineSources, renderGuidelines } from "./guidelines.ts";
+import { guidelineSources, loadPlaybook, renderGuidelines } from "./guidelines.ts";
 import { allDependencies, commandsFor, dependencyChanges, detectProject, PROTECTED_GLOBS, readPackageJson, toolsFor, writeScopeFor, type ProjectInfo } from "./project.ts";
 import { buildRepairPrompt, buildSystemPrompt, buildUserPrompt } from "./prompts.ts";
 
@@ -32,13 +32,16 @@ export interface TeamSettings {
   extraCommands: string[];
   /** Wait time after hitting the usage limit when no reset time is known. */
   usageLimitRetryMinutes: number;
-  /** Overrides the detected test command for the final gate. */
+  /**
+   * Overrides the detected test command for the final gate. One command per line: every line must pass
+   * (e.g. the same checks your CI runs: tests, style checks, contract checks).
+   */
   testCommand: string;
   /** Install the project's existing dependencies in a fresh worktree. */
   installDeps: boolean;
   /** Workspace folders with several repos: the repos (folder names) tickets may change. Empty = all of them. */
   workspaceRepos: string[];
-  /** Workspace folders with several repos: test command per repo folder name (empty = detected from package.json). */
+  /** Workspace folders with several repos: test commands per repo folder name, one per line (empty = detected from package.json). */
   repoTestCommands: Record<string, string>;
   /**
    * Branch new tickets start from, PRs target and "update from main" merges (empty = the remote's default branch).
@@ -48,6 +51,18 @@ export interface TeamSettings {
   repoBaseBranches: Record<string, string>;
   /** Overrides the detected install command (e.g. "pnpm install --frozen-lockfile"). */
   installCommand: string;
+  /**
+   * The developer's own ticket workflow (e.g. a Claude Code command file like ~/.claude/commands/ticket.md),
+   * given to every role as read-only working rules. Empty = none.
+   */
+  playbookPath: string;
+  /** Stop after planning and wait for a person's "go" before Dev starts (status "awaiting_approval"). */
+  requireApproval: boolean;
+  /**
+   * Ticket branch name. Placeholders: {key} (Jira/GitHub key, else the ticket id), {slug} (title), {id} (ticket id),
+   * {type} ("bugfix" for bugs, else "feature"). Empty = agents/<key>-<title>-<id>.
+   */
+  branchTemplate: string;
 }
 
 export const DEFAULT_SETTINGS: TeamSettings = {
@@ -63,6 +78,9 @@ export const DEFAULT_SETTINGS: TeamSettings = {
   baseBranch: "",
   repoBaseBranches: {},
   installCommand: "",
+  playbookPath: "",
+  requireApproval: false,
+  branchTemplate: "",
 };
 
 export interface TeamOptions {
@@ -98,6 +116,8 @@ interface RunState {
   rescued: boolean;
   rescueNext: boolean;
   verify?: { command: string; passed: boolean; output: string } | { skipped: string };
+  /** A person said "go" on the plan (only used when approval is required). */
+  approved?: boolean;
   /** Set while a follow-up revision runs: only these stages run, in pipeline order. */
   revision?: { n: number; kind: FollowUpKind; stages: string[]; conflicts: string[]; mergeDone: boolean };
 }
@@ -107,6 +127,15 @@ class Cancelled extends Error {
   constructor() {
     super("Cancelled");
     this.name = "Cancelled";
+  }
+}
+
+/** Planning is done and a person must approve the plan: the run ends here and resumes on "go". */
+class AwaitingApproval extends Error {
+  readonly expected = true;
+  constructor() {
+    super("Waiting for approval");
+    this.name = "AwaitingApproval";
   }
 }
 
@@ -130,6 +159,8 @@ interface Ctx {
   guidelines: string;
   /** The background dependency install, when one is running. */
   install?: Promise<void>;
+  /** The developer's own workflow file, rendered for the system prompt (see loadPlaybook). */
+  playbook: string;
 }
 
 /** One repository a ticket works in: the only one for a normal ticket, one of several in a workspace. */
@@ -167,6 +198,35 @@ function filesOfUnit(u: Unit, files: string[]): string[] {
 function branchSlug(t: Ticket): string {
   const key = t.source === "jira" && t.sourceRef && /^[A-Z][A-Z0-9_]*-\d+$/i.test(t.sourceRef) ? t.sourceRef.toUpperCase() : "";
   return key ? `${key}-${slugify(t.title)}`.replace(/-+$/g, "") : slugify(t.title);
+}
+
+/** A configured test command can hold several commands, one per line; each must pass. */
+export function commandLines(cmd: string | undefined): string[] {
+  return (cmd ?? "")
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** Placeholder values for a ticket's branch name. */
+function branchVars(t: Ticket): Record<string, string> {
+  const ref = t.sourceRef ?? "";
+  const key = t.source === "jira" && /^[A-Z][A-Z0-9_]*-\d+$/i.test(ref) ? ref.toUpperCase() : /#(\d+)$/.exec(ref)?.[1] ?? t.id;
+  return { key, slug: slugify(t.title), id: t.id, type: t.type === "bug" ? "bugfix" : "feature" };
+}
+
+/** The branch name from the configured pattern, cleaned up into something git accepts. */
+export function renderBranchName(template: string, t: Ticket): string {
+  const vars = branchVars(t);
+  const raw = template.replace(/\{(key|slug|id|type)\}/g, (_, k: string) => vars[k]!);
+  return raw
+    .replace(/[^A-Za-z0-9._/-]+/g, "-")
+    .replace(/\/{2,}/g, "/")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/(^[-./]+)|([-./]+$)/g, "")
+    .replace(/\.lock(\/|$)/g, "-lock$1")
+    .slice(0, 120);
 }
 
 export function slugify(s: string): string {
@@ -208,7 +268,7 @@ export class Team {
   private runs = new Map<string, Promise<void>>();
   private shuttingDown = false;
   private queue: string[] = [];
-  private waiters = new Map<string, ((t: Ticket) => void)[]>();
+  private waiters = new Map<string, { statuses: TicketStatus[]; resolve: (t: Ticket) => void }[]>();
   private wakers = new Map<string, () => void>();
   private readonly o: TeamOptions;
 
@@ -268,6 +328,12 @@ export class Team {
   }
 
   cancel(id: string): void {
+    const waiting = this.o.store.getTicket(id);
+    if (waiting?.status === "awaiting_approval" && !this.controllers.has(id)) {
+      this.saveAndEmit({ ...waiting, status: "cancelled", stage: undefined, updatedAt: Date.now() });
+      this.log(id, "warn", "Plan not approved; ticket cancelled. Retry brings the plan back for approval.");
+      return;
+    }
     const qi = this.queue.indexOf(id);
     if (qi >= 0) {
       this.queue.splice(qi, 1);
@@ -289,6 +355,57 @@ export class Team {
     this.queue.push(id);
     this.pump();
     return next;
+  }
+
+  /** The person's "go" on the plan: Dev starts, with any notes they added. */
+  approve(id: string, notes = ""): Ticket {
+    const t = this.awaiting(id);
+    const state = this.o.store.loadState<RunState>(id) ?? this.initialState();
+    state.approved = true;
+    const note = notes.trim();
+    const dev = this.activeStages(state, t)[state.index];
+    if (note && dev) {
+      const fb: Feedback = { from: "approval", to: dev.id, round: 1, kind: "sendBack", text: `Notes from the person who approved the plan:\n\n${note}` };
+      (state.pending[dev.id] ??= []).push(fb);
+      state.history.push(fb);
+    }
+    this.o.store.saveState(id, state);
+    const next: Ticket = { ...t, status: "queued", updatedAt: Date.now() };
+    this.saveAndEmit(next);
+    this.log(id, "info", `Plan approved${note ? " with notes" : ""}. Dev starts.`);
+    this.queue.push(id);
+    this.pump();
+    return next;
+  }
+
+  /** The person wants a different plan: planning runs again from the plan stage with their notes, then waits again. */
+  requestPlanChanges(id: string, notes: string): Ticket {
+    const t = this.awaiting(id);
+    const note = notes.trim();
+    if (!note) throw new Error("Say what should change in the plan.");
+    const state = this.o.store.loadState<RunState>(id) ?? this.initialState();
+    const stages = this.activeStages(state, t);
+    const planId = this.o.pipeline.rescue?.to ?? stages[Math.max(0, state.index - 1)]?.id;
+    const i = stages.findIndex((x) => x.id === planId);
+    if (i < 0 || !planId) throw new Error("This pipeline has no planning stage to send the notes to.");
+    const fb: Feedback = { from: "approval", to: planId, round: (state.rounds[planId] ?? 0) + 1, kind: "sendBack", text: `The plan was not approved yet. Revise it:\n\n${note}` };
+    (state.pending[planId] ??= []).push(fb);
+    state.history.push(fb);
+    state.index = i;
+    this.o.store.saveState(id, state);
+    const next: Ticket = { ...t, status: "queued", updatedAt: Date.now() };
+    this.saveAndEmit(next);
+    this.log(id, "info", `Plan changes requested: ${this.label(planId)} revises the plan.`);
+    this.queue.push(id);
+    this.pump();
+    return next;
+  }
+
+  private awaiting(id: string): Ticket {
+    const t = this.o.store.getTicket(id);
+    if (!t) throw new Error("Ticket not found.");
+    if (t.status !== "awaiting_approval") throw new Error("This ticket is not waiting for approval.");
+    return t;
   }
 
   /**
@@ -322,6 +439,13 @@ export class Team {
         "Address these PR review comments:\n" +
         comments.map((c) => `- ${where(c)}@${c.author}: ${c.body.replace(/\r?\n/g, "\n  ")}`).join("\n") +
         (note ? `\n\nAlso: ${note}` : "");
+    } else if (req.kind === "verify") {
+      if (!note) throw new Error("Say where it is deployed (e.g. the test site's URL) and anything to check.");
+      request =
+        "This ticket's changes are now deployed. Verify the ticket on that deployed environment, not on a local build:\n\n" +
+        `${note}\n\n` +
+        "Check every acceptance criterion there with evidence (spec runs, screenshots, recordings). Follow the developer's playbook for verification and demos if there is one. " +
+        "Do not change code. If something fails, say exactly what and where, so a change request can be made.";
     } else {
       const target = t.repos?.length ? "each repository's default branch" : (t.defaultBranch ?? "the default branch");
       request = `Bring the branch up to date with ${target} and fix any merge conflicts.${note ? `\n\n${note}` : ""}`;
@@ -338,17 +462,21 @@ export class Team {
     state.verify = undefined;
     state.pending = {};
     state.index = 0;
-    state.revision = { n, kind: req.kind, stages: req.kind === "update" ? [] : fromDev, conflicts: [], mergeDone: false };
+    const qaStage = this.o.pipeline.stages.find((x) => this.kindOf(x.id) === "qa")?.id;
+    if (req.kind === "verify" && !qaStage) throw new Error("The pipeline has no QA stage to verify with.");
+    const stages = req.kind === "update" ? [] : req.kind === "verify" ? [qaStage!] : fromDev;
+    state.revision = { n, kind: req.kind, stages, conflicts: [], mergeDone: false };
     if (req.kind !== "update") {
-      const devStage = fromDev[0]!;
-      state.pending[devStage] = [{ from: "follow-up request", to: devStage, text: request, round: n, kind: "sendBack" }];
+      const first = stages[0]!;
+      state.pending[first] = [{ from: "follow-up request", to: first, text: request, round: n, kind: "sendBack" }];
     }
     this.o.store.saveState(id, state);
 
     const info: RevisionInfo = { n, kind: req.kind, request, status: "running", startedAt: Date.now() };
     const next: Ticket = { ...t, status: "queued", error: undefined, report: undefined, revisions: [...(t.revisions ?? []), info], updatedAt: Date.now() };
     this.saveAndEmit(next);
-    this.log(id, "info", `Follow-up ${n} received (${req.kind === "change" ? "change request" : req.kind === "review" ? "review comments" : `update from ${t.repos?.length ? "the default branches" : t.defaultBranch}`}).`);
+    const what = { change: "change request", review: "review comments", verify: "verify the deployed build", update: `update from ${t.repos?.length ? "the default branches" : t.defaultBranch}` }[req.kind];
+    this.log(id, "info", `Follow-up ${n} received (${what}).`);
     this.queue.push(id);
     this.pump();
     return next;
@@ -366,9 +494,11 @@ export class Team {
     return this.o.roles.find((r) => r.id === st?.role)?.kind;
   }
 
-  private activeStages(s: RunState): StageSpec[] {
+  /** The stages this run goes through: a revision's own list, else the pipeline minus stages this ticket type skips. */
+  private activeStages(s: RunState, t: Ticket): StageSpec[] {
     const rev = s.revision;
-    return rev ? this.o.pipeline.stages.filter((x) => rev.stages.includes(x.id)) : this.o.pipeline.stages;
+    if (rev) return this.o.pipeline.stages.filter((x) => rev.stages.includes(x.id));
+    return this.o.pipeline.stages.filter((x) => !(t.type && x.skipFor?.includes(t.type)));
   }
 
   /** For "update" follow-ups: merge the default branch in, then decide which stages need to run. */
@@ -417,11 +547,16 @@ export class Team {
   }
 
   waitForFinal(id: string): Promise<Ticket> {
+    return this.waitForStatus(id, FINAL_STATUSES);
+  }
+
+  /** Resolves once the ticket is in one of these statuses (checked when a run ends or the ticket is saved outside a run). */
+  waitForStatus(id: string, statuses: TicketStatus[]): Promise<Ticket> {
     const t = this.o.store.getTicket(id);
-    if (t && FINAL_STATUSES.includes(t.status)) return Promise.resolve(t);
+    if (t && statuses.includes(t.status)) return Promise.resolve(t);
     return new Promise((resolve) => {
       const list = this.waiters.get(id) ?? [];
-      list.push(resolve);
+      list.push({ statuses, resolve });
       this.waiters.set(id, list);
     });
   }
@@ -473,10 +608,14 @@ export class Team {
   }
 
   private notifyIfFinal(t: Ticket | undefined): void {
-    if (!t || !FINAL_STATUSES.includes(t.status)) return;
+    if (!t) return;
     const list = this.waiters.get(t.id) ?? [];
-    this.waiters.delete(t.id);
-    for (const fn of list) fn(t);
+    const due = list.filter((w) => w.statuses.includes(t.status));
+    if (!due.length) return;
+    const rest = list.filter((w) => !due.includes(w));
+    if (rest.length) this.waiters.set(t.id, rest);
+    else this.waiters.delete(t.id);
+    for (const w of due) w.resolve(t);
   }
 
   private log(ticketId: string | undefined, kind: LogKind, text: string): void {
@@ -539,17 +678,21 @@ export class Team {
       signal,
       deadline: Date.now() + this.settings.maxTicketMinutes * 60_000,
       guidelines: "",
+      playbook: "",
     };
     try {
       ctx.update({ status: "running", resumeAt: undefined, error: undefined });
       if (ctx.state.revision) this.setRevision(ctx, { status: "running", endedAt: undefined });
       await this.prepareWorkspace(ctx);
       ctx.guidelines = this.loadGuidelines(ctx);
+      ctx.playbook = this.loadPlaybook(ctx);
       await this.mergeDefaultIfNeeded(ctx);
       await this.runStages(ctx);
-      await this.publish(ctx);
+      if (ctx.state.revision?.kind === "verify") this.finishVerify(ctx);
+      else await this.publish(ctx);
     } catch (e) {
       const t = ctx.ticket;
+      if (e instanceof AwaitingApproval) return;
       if (this.shuttingDown) {
         // interrupted by the app stopping, not cancelled by a person: resume from this stage on next start
         this.log(id, "warn", `Interrupted because the app stopped. It will continue from ${t.stage ? this.label(t.stage) : "the start"} when the app starts again.`);
@@ -634,6 +777,7 @@ export class Team {
       ticketId: t.id,
       slug: branchSlug(t),
       defaultBranch: base,
+      branch: await this.newBranchName(t, [{ repoPath: info.root!, base }]),
     });
     ctx.update({ repoPath: info.root!, worktree: wt.path, branch: wt.branch, baseSha: wt.baseSha, defaultBranch: base });
     this.log(t.id, "info", `Created isolated worktree on branch ${wt.branch}, from ${base}`);
@@ -661,10 +805,12 @@ export class Team {
     const slug = branchSlug(t);
     const folder = path.join(worktreesDir, `${slug.slice(0, 24)}-${t.id}`);
     const repos: TicketRepo[] = [];
+    const baseOf = (r: (typeof usable)[number]) => this.settings.repoBaseBranches[r.name] || r.defaultBranch!;
+    const branch = await this.newBranchName(t, usable.map((r) => ({ repoPath: r.root!, base: baseOf(r) })));
     try {
       for (const r of usable) {
-        const base = this.settings.repoBaseBranches[r.name] || r.defaultBranch!;
-        const wt = await this.git.createWorktree({ repoPath: r.root!, worktreesDir, ticketId: t.id, slug, defaultBranch: base, path: path.join(folder, r.name) });
+        const base = baseOf(r);
+        const wt = await this.git.createWorktree({ repoPath: r.root!, worktreesDir, ticketId: t.id, slug, defaultBranch: base, branch, path: path.join(folder, r.name) });
         repos.push({ name: r.name, repoPath: r.root!, worktree: wt.path, branch: wt.branch, baseSha: wt.baseSha, defaultBranch: base });
       }
     } catch (e) {
@@ -704,6 +850,27 @@ export class Team {
     }
     for (const r of t.repos) await this.git.removeWorktree(r.repoPath, r.worktree, { deleteBranch: r.branch }).catch(() => undefined);
     fs.rmSync(t.worktree!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+
+  /**
+   * The new ticket branch, the same in every repo: the configured pattern, or agents/<key>-<title>-<id>.
+   * A name already used in any of the repos (locally or on origin) gets the ticket id appended, so the
+   * team never reuses someone's branch.
+   */
+  private async newBranchName(t: Ticket, repos: { repoPath: string; base: string }[]): Promise<string> {
+    const template = this.settings.branchTemplate.trim();
+    if (!template) return `${BRANCH_PREFIX}${branchSlug(t)}-${t.id}`;
+    const name = renderBranchName(template, t);
+    if (!name) throw new Error(`The branch name pattern "${template}" gives an empty name.`);
+    const taken = async (n: string) => {
+      for (const r of repos) if (isProtectedBranch(n, r.base) || (await this.git.branchExists(r.repoPath, n))) return true;
+      return false;
+    };
+    if (!(await taken(name))) return name;
+    const unique = `${name}-${t.id}`;
+    if (await taken(unique)) throw new Error(`Branch names "${name}" and "${unique}" are both taken or protected. Change the branch name pattern in Settings.`);
+    this.log(t.id, "info", `Branch ${name} already exists, so this ticket uses ${unique}.`);
+    return unique;
   }
 
   /** Updates one repo's fields (the top-level fields for a single-repo ticket). */
@@ -804,8 +971,10 @@ export class Team {
     const s = ctx.state;
     for (;;) {
       this.checkLimits(ctx);
-      const stages = this.activeStages(s);
+      const stages = this.activeStages(s, ctx.ticket);
       if (s.index >= stages.length) {
+        // verifying a deployed build changes nothing locally, so there is nothing for the test gate to run
+        if (s.revision?.kind === "verify") return;
         ctx.update({ stage: "verify" });
         await this.waitForInstall(ctx);
         s.verify = await this.verify(ctx);
@@ -820,6 +989,7 @@ export class Team {
       }
       const stage = stages[s.index]!;
       const role = this.o.roles.find((r) => r.id === stage.role)!;
+      if (role.kind === "dev" && !s.revision && this.settings.requireApproval && !s.approved) this.waitForApproval(ctx, stages);
       if (this.needsDeps(role)) await this.waitForInstall(ctx);
       const output = await this.runStage(ctx, stage, role);
       if (role.kind === "dev" && s.revision?.conflicts.length) {
@@ -841,6 +1011,12 @@ export class Team {
         }
       }
       const gate = evaluateGate(role.kind, output);
+      if (s.revision?.kind === "verify") {
+        // a deployed build can't be fixed by sending work back here: report it, and a change request follows if needed
+        s.index++;
+        this.o.store.saveState(ctx.ticket.id, s);
+        continue;
+      }
       if (gate.type === "reject") throw new TicketFailure(gate.reason, "rejected");
       if (gate.type === "sendBack") {
         if (!stage.sendBackTo) throw new TicketFailure(`${this.label(stage.id)} found blocking problems: ${gate.text}`);
@@ -853,13 +1029,59 @@ export class Team {
     }
   }
 
+  /** Ends the run at the approval gate with the plan so far as the brief. Throws AwaitingApproval. */
+  private waitForApproval(ctx: Ctx, stages: StageSpec[]): never {
+    const s = ctx.state;
+    const planned = stages.slice(0, s.index).filter((x) => s.markdown[x.id]);
+    const brief = planned
+      .map((x) => {
+        const r = this.o.roles.find((rr) => rr.id === x.role)!;
+        return `## ${r.title} (${r.name})${x.mode ? ` · ${x.mode}` : ""}\n\n${s.markdown[x.id]}`;
+      })
+      .join("\n\n");
+    this.o.store.saveState(ctx.ticket.id, s);
+    ctx.update({ status: "awaiting_approval", stage: undefined, brief });
+    this.log(ctx.ticket.id, "info", "Plan ready. Waiting for your go before Dev starts (approve it, or ask for changes).");
+    throw new AwaitingApproval();
+  }
+
+  /** A "verify the deployed build" follow-up: QA's findings become the report; the PR is left as it is. */
+  private finishVerify(ctx: Ctx): void {
+    const s = ctx.state;
+    const rev = s.revision!;
+    const qaId = rev.stages[0]!;
+    const out = s.outputs[qaId] as { summary?: string } | undefined;
+    const passed = evaluateGate("qa", out).type === "pass";
+    const summary = `${passed ? "Verified on the deployed build" : "Problems found on the deployed build"}: ${out?.summary ?? ""}`.trim();
+    this.setRevision(ctx, { status: passed ? "done" : "failed", endedAt: Date.now(), summary });
+    this.log(ctx.ticket.id, passed ? "info" : "warn", summary);
+    s.revision = undefined;
+    ctx.update({
+      status: ctx.ticket.prUrl || ctx.ticket.repos?.some((r) => r.prUrl) ? "pr_opened" : "pr_ready",
+      stage: undefined,
+      report: `# Verification of the deployed build (follow-up ${rev.n})\n\n${s.markdown[qaId] ?? "(no report)"}`,
+    });
+  }
+
+  private loadPlaybook(ctx: Ctx): string {
+    const file = this.settings.playbookPath.trim();
+    if (!file) return "";
+    const r = loadPlaybook(file);
+    if (!r.ok) {
+      this.log(ctx.ticket.id, "warn", `Playbook not used: ${r.error}`);
+      return "";
+    }
+    this.log(ctx.ticket.id, "info", `Playbook for the team (read only): ${path.basename(file)}`);
+    return r.text;
+  }
+
   private sendBack(ctx: Ctx, counter: string, from: string, to: string, text: string): void {
     const s = ctx.state;
     const count = s.sendBacks[counter] ?? 0;
     const limit = s.limits[counter] ?? 0;
     // a revision that skipped a stage (e.g. Dev after a clean merge) brings it in when work is sent back to it
     if (s.revision && count < limit && !s.revision.stages.includes(to)) s.revision.stages.push(to);
-    const indexOf = (id: string) => this.activeStages(s).findIndex((x) => x.id === id);
+    const indexOf = (id: string) => this.activeStages(s, ctx.ticket).findIndex((x) => x.id === id);
     if (count < limit) {
       s.sendBacks[counter] = count + 1;
       const fb: Feedback = { from, to, text, round: count + 1, kind: "sendBack" };
@@ -911,15 +1133,18 @@ export class Team {
       const multi = !!t.repos?.length;
       const projects = this.projects(t);
       const merged: ProjectInfo = { scriptCommands: [...new Set(projects.flatMap((x) => x.p.scriptCommands))], dependencies: {} };
-      // in a workspace, QA and Dev may run each repo's configured test command
-      const repoTests = multi && (role.commands === "test" || role.commands === "dev") ? projects.map((x) => this.settings.repoTestCommands[x.u.name]).filter((c): c is string => !!c) : [];
-      const commands = [...new Set(commandsFor(role.commands, merged, [...this.settings.extraCommands, ...repoTests]))];
+      // QA and Dev may run every command of the test gate (per repo in a workspace), so they can check before it does
+      const gateCommands = role.commands === "test" || role.commands === "dev" ? projects.flatMap((x) => commandLines(x.p.testCommand)) : [];
+      const commands = [...new Set(commandsFor(role.commands, merged, [...this.settings.extraCommands, ...gateCommands]))];
+      const show = (cmd: string | undefined) => commandLines(cmd).map((c) => `\`${c}\``).join(", then ");
       const testCommand = multi
         ? projects
             .filter((x) => x.p.testCommand)
-            .map((x) => `\`${x.u.name}\`: \`${x.p.testCommand}\``)
+            .map((x) => `\`${x.u.name}\`: ${show(x.p.testCommand)}`)
             .join("; ") || undefined
-        : projects[0]!.p.testCommand;
+        : projects[0]!.p.testCommand
+          ? show(projects[0]!.p.testCommand)
+          : undefined;
       const schema = jsonSchemaFor(role.kind);
 
       const wantsDiff = role.kind === "qa" || role.kind === "docs" || (role.kind === "security" && stage.mode === "diff") || (role.kind === "dev" && round > 1);
@@ -982,7 +1207,7 @@ export class Team {
         round,
         model: this.settings.roleModels[role.id] || role.model,
         effort: role.effort,
-        systemPrompt: buildSystemPrompt(this.o.promptsDir, role, ctx.guidelines),
+        systemPrompt: buildSystemPrompt(this.o.promptsDir, role, [ctx.guidelines, ctx.playbook].filter(Boolean).join("\n\n")),
         prompt,
         cwd: wt,
         tools: toolsFor(role.access, commands.length > 0),
@@ -1086,12 +1311,26 @@ export class Team {
       this.log(ctx.ticket.id, "warn", "No test command found; skipping the automated test gate.");
       return { skipped: 'No test command found (no "test" script in package.json and none configured).' };
     }
-    this.log(ctx.ticket.id, "info", `Automated test gate: running \`${project.testCommand}\``);
-    const r = await exec(project.testCommand, [], { cwd: wt, shell: true, timeoutMs: 15 * 60_000, signal: ctx.signal, env: { ...process.env, CI: "1" } });
-    if (ctx.signal.aborted) throw new Cancelled();
-    const passed = r.code === 0 && !r.timedOut;
-    this.log(ctx.ticket.id, passed ? "info" : "warn", `Automated test gate ${passed ? "passed" : "failed"}.`);
-    return { command: project.testCommand, passed, output: tail(r.stdout + "\n" + r.stderr, 3000) };
+    const r = await this.runChecks(ctx, wt, commandLines(project.testCommand), "");
+    this.log(ctx.ticket.id, r.passed ? "info" : "warn", `Automated test gate ${r.passed ? "passed" : "failed"}.`);
+    return { command: r.ran.join(" · "), passed: r.passed, output: tail(r.output, 3000) };
+  }
+
+  /** Runs a gate's commands in order and stops at the first failure (later checks would only add noise). */
+  private async runChecks(ctx: Ctx, cwd: string, commands: string[], repo: string): Promise<{ passed: boolean; ran: string[]; output: string }> {
+    const ran: string[] = [];
+    const out: string[] = [];
+    for (const cmd of commands) {
+      this.log(ctx.ticket.id, "info", `Automated test gate: running \`${cmd}\`${repo ? ` in ${repo}` : ""}`);
+      const r = await exec(cmd, [], { cwd, shell: true, timeoutMs: 15 * 60_000, signal: ctx.signal, env: { ...process.env, CI: "1" } });
+      if (ctx.signal.aborted) throw new Cancelled();
+      const ok = r.code === 0 && !r.timedOut;
+      ran.push(cmd);
+      const text = tail(r.stdout + "\n" + r.stderr, ok ? 300 : 2500);
+      out.push(commands.length > 1 ? `$ ${cmd} → ${ok ? "passed" : r.timedOut ? "TIMED OUT" : "FAILED"}\n${text}` : text);
+      if (!ok) return { passed: false, ran, output: out.join("\n\n") };
+    }
+    return { passed: true, ran, output: out.join("\n\n") };
   }
 
   /** Workspace tickets: runs the test command of every repo that changed; the gate passes only if all pass. */
@@ -1107,13 +1346,10 @@ export class Team {
         missing.push(u.name);
         continue;
       }
-      this.log(t.id, "info", `Automated test gate: running \`${p.testCommand}\` in ${u.name}`);
-      const r = await exec(p.testCommand, [], { cwd: u.dir, shell: true, timeoutMs: 15 * 60_000, signal: ctx.signal, env: { ...process.env, CI: "1" } });
-      if (ctx.signal.aborted) throw new Cancelled();
-      const ok = r.code === 0 && !r.timedOut;
-      passed &&= ok;
-      ran.push(`${u.name}: ${p.testCommand}`);
-      outputs.push(`[${u.name}] ${ok ? "passed" : "FAILED"}\n${tail(r.stdout + "\n" + r.stderr, ok ? 300 : 2500)}`);
+      const r = await this.runChecks(ctx, u.dir, commandLines(p.testCommand), u.name);
+      passed &&= r.passed;
+      ran.push(`${u.name}: ${r.ran.join(", ")}`);
+      outputs.push(`[${u.name}] ${r.passed ? "passed" : "FAILED"}\n${r.output}`);
     }
     if (missing.length) this.log(t.id, "warn", `No test command for ${missing.join(", ")}; set one per repository in Settings.`);
     if (!ran.length) {

@@ -19,7 +19,7 @@ export const appSettingsSchema = z.object({
   /** For a folder holding several repos: which ones tickets may change (folder names). Empty = all. */
   workspaceRepos: z.array(z.string().trim().min(1).max(200)).max(50),
   /** For a folder holding several repos: test command per repo folder name. */
-  repoTestCommands: z.record(z.string().max(200), z.string().trim().max(300)).transform((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v))),
+  repoTestCommands: z.record(z.string().max(200), z.string().trim().max(2000)).transform((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v))),
   /** Branch new tickets start from and PRs target (empty = the remote's default branch). */
   baseBranch: branchName,
   /** For a folder holding several repos: that branch per repo folder name (missing/empty = the repo's default branch). */
@@ -47,7 +47,19 @@ export const appSettingsSchema = z.object({
   roleModels: z.record(z.string(), z.string().max(100)),
   extraCommands: z.array(z.string().max(200)).max(50),
   usageLimitRetryMinutes: z.number().int().min(1).max(600),
-  testCommand: z.string().max(300),
+  /** One command per line; the test gate runs them in order and all must pass. */
+  testCommand: z.string().max(2000),
+  /** The developer's own ticket workflow file (e.g. ~/.claude/commands/ticket.md), read only. */
+  playbookPath: z.string().trim().max(1000),
+  /** Wait for a person's "go" on the plan before Dev starts. */
+  requireApproval: z.boolean(),
+  /** Branch name pattern with {key}, {slug}, {id}, {type} (empty = agents/<key>-<title>-<id>). */
+  branchTemplate: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((b) => !b || (/^[A-Za-z0-9._/{}-]+$/.test(b) && !b.startsWith("-") && !b.includes("..")), "Use letters, digits, - _ . / and the placeholders {key} {slug} {id} {type}.")
+    .refine((b) => !b || /\{(key|slug|id)\}/.test(b), "Include {key}, {slug} or {id} so each ticket gets its own branch."),
   installDeps: z.boolean(),
   installCommand: z.string().max(300),
   /** Research loop: who the product is for, how it makes money, goals, off-limits areas. */
@@ -92,6 +104,9 @@ export function teamSettingsOf(s: AppSettings): TeamSettings {
     testCommand: s.testCommand,
     installDeps: s.installDeps,
     installCommand: s.installCommand,
+    playbookPath: s.playbookPath,
+    requireApproval: s.requireApproval,
+    branchTemplate: s.branchTemplate,
     workspaceRepos: s.workspaceRepos,
     repoTestCommands: s.repoTestCommands,
     baseBranch: s.baseBranch,

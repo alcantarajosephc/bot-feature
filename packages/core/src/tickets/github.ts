@@ -146,6 +146,7 @@ export class GitHubIssueSource implements TicketSource {
     }
     let description = parts.join("\n\n");
     if (description.length > MAX_DESCRIPTION) description = description.slice(0, MAX_DESCRIPTION) + "\n\n…(truncated)";
-    return { title: issue.title.trim().slice(0, 200), description, source: this.id, sourceRef: key, sourceUrl: issue.url };
+    const type = labels.some((l) => /(bug|defect)/i.test(l)) ? "bug" : "feature";
+    return { title: issue.title.trim().slice(0, 200), description, source: this.id, sourceRef: key, sourceUrl: issue.url, type };
   }
 }
